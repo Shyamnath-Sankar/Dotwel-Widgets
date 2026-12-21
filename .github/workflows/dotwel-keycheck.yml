@@ -1,0 +1,97 @@
+name: AnyWidgets bundle with the registered key
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout AnyWidgets source
+        uses: actions/checkout@v4
+        with:
+          repository: Shyamnath-Sankar/Nothing-Widgets
+          path: src
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Identify the upload key in this repo
+        id: id
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then echo "::error::KEYSTORE_BASE64 is not set in this repo"; exit 1; fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/my-upload-key.jks"
+          keytool -list -v -keystore "$GITHUB_WORKSPACE/my-upload-key.jks" -storepass "$STORE_PASSWORD" > /tmp/ks.txt
+          FPR=$(grep -m1 'SHA1:' /tmp/ks.txt | sed 's/.*SHA1: //')
+          FPR256=$(grep -m1 'SHA256:' /tmp/ks.txt | sed 's/.*SHA256: //')
+          OWNER=$(grep -m1 'Owner:' /tmp/ks.txt | sed 's/.*Owner: //')
+          ALIAS=$(grep -m1 'Alias name:' /tmp/ks.txt | sed 's/.*Alias name: //')
+          echo "alias=$ALIAS"
+          echo "owner=$OWNER"
+          echo "sha1=$FPR"
+          echo "sha256=$FPR256"
+          {
+            echo "### Keystore held in this repo"
+            echo ""
+            echo "- alias: \`$ALIAS\`"
+            echo "- owner: \`$OWNER\`"
+            echo "- SHA-1: \`$FPR\`"
+            echo "- SHA-256: \`$FPR256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$FPR" = "79:21:7D:32:C2:80:7B:29:FE:6D:F6:7C:6B:3C:3C:49:65:BA:0D:79" ]; then
+            echo "match=true" >> "$GITHUB_OUTPUT"
+            echo "MATCH: this is the key Play has registered."
+          else
+            echo "match=false" >> "$GITHUB_OUTPUT"
+            echo "NO MATCH: this key is not the one Play has registered."
+          fi
+
+      - name: Build release AAB with this key
+        if: steps.id.outputs.match == 'true'
+        working-directory: src
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:bundleRelease --stacktrace
+
+      - name: Verify and collect
+        if: steps.id.outputs.match == 'true'
+        run: |
+          set -euo pipefail
+          AAB=src/app/build/outputs/bundle/release/app-release.aab
+          ls -l "$AAB"
+          unzip -l "$AAB" | grep -q 'BundleConfig.pb'
+          unzip -l "$AAB" | grep -q 'META-INF/UPLOAD.SF'
+          unzip -l "$AAB" | grep -q 'META-INF/UPLOAD.RSA'
+          keytool -printcert -jarfile "$AAB" | grep -E 'Owner:|SHA1:|SHA256:'
+          mkdir -p out
+          cp "$AAB" out/NothingWidgets-1.0.aab
+
+      - name: Publish the bundle
+        if: steps.id.outputs.match == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: anywidgets-aab
+          name: AnyWidgets bundle signed with the registered upload key
+          body: |
+            AnyWidgets (com.dotwellabs.anywidgets) built from Shyamnath-Sankar/Nothing-Widgets and signed with the upload key already registered in Play.
+          files: out/NothingWidgets-1.0.aab
+          fail_on_unmatched_files: true
